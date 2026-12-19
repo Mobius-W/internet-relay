@@ -1,0 +1,64 @@
+name: redroid-relay
+# Relay for the Remix mini redroid test: the device (10.26.95.102) has no working DNS
+# (UDP/53 dead, router does not forward), so nothing can be fetched device-side.
+# This workflow pulls the redroid arm64 image + docker static aarch64 binaries on the
+# runner and ships them as an artifact (repo pattern: split >1800m, compression-level 0,
+# retention 2 days). Mac downloads via `gh run download`, then scp to the device.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'redroid tag; empty = try candidates in order'
+        required: false
+        default: ''
+        type: string
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: List available tags (diagnostic)
+        continue-on-error: true
+        run: |
+          TOKEN=$(curl -s "https://auth.docker.io/token?service=registry.docker.io&scope=repository:redroid/redroid:pull" | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+          curl -s -H "Authorization: Bearer $TOKEN" "https://registry-1.docker.com/v2/redroid/redroid/tags/list?n=500" | python3 -c 'import sys,json;print("\n".join(json.load(sys.stdin).get("tags",[])))' | sort | head -80
+      - name: Pull + save redroid arm64
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          CANDIDATES="${{ inputs.tag }}"
+          [ -n "$CANDIDATES" ] || CANDIDATES="12.0.0-latest 11.0.0-latest 13.0.0-latest 14.0.0-latest latest"
+          for t in $CANDIDATES; do
+            echo "== trying redroid/redroid:$t =="
+            if docker pull --platform linux/arm64 "redroid/redroid:$t"; then
+              echo "$t" > out/PULLED_TAG.txt
+              docker save "redroid/redroid:$t" | gzip -1 > out/redroid-arm64.tar.gz
+              break
+            fi
+          done
+          [ -f out/redroid-arm64.tar.gz ] || { echo "ERROR: no candidate tag pulled"; exit 1; }
+          ls -l out/
+      - name: Fetch docker static aarch64
+        run: |
+          set -euo pipefail
+          cd out
+          VER=$(curl -s https://download.docker.com/linux/static/stable/aarch64/ | grep -oE 'docker-[0-9]+\.[0-9]+\.[0-9]+\.tgz' | sort -V | tail -1)
+          echo "docker static version: $VER"
+          curl -sL --retry 3 -o "$VER" "https://download.docker.com/linux/static/stable/aarch64/$VER"
+          ls -l "$VER"
+      - name: Checksums
+        run: cd out && sha256sum * | tee SHA256SUMS.txt
+      - name: Split big image (repo pattern)
+        run: |
+          cd out
+          f=redroid-arm64.tar.gz
+          sz=$(stat -c%s "$f")
+          echo "IMAGE SIZE=$sz"
+          if [ "$sz" -gt 1800000000 ]; then split -b 1800m -d -a 2 "$f" part_; rm -f "$f"; fi
+          ls -l
+      - uses: actions/upload-artifact@v4
+        with:
+          name: redroid-relay
+          path: out/*
+          compression-level: 0
+          retention-days: 2
